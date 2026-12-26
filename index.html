@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Coin Pouch VR Prototype</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #8fd3ff; overflow: hidden; }
+  canvas { image-rendering: pixelated; width: 100%; height: 100%; display: block; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import * as CANNON from 'cannon-es';
+
+// ---------- Renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(0.35);            // low internal resolution = chunky pixels
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8fd3ff);
+scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(2, 4, 2);
+scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 50);
+const rig = new THREE.Group();          // player rig, moves with the headset
+rig.position.set(0, 0, 0.6);
+rig.add(camera);
+scene.add(rig);
+
+// ---------- Physics world ----------
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = true;
+
+const floor = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+floor.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+world.addBody(floor);
+
+// ---------- Baseplate (Roblox-style studs) ----------
+const plateSize = 10;
+const plateMat = new THREE.MeshLambertMaterial({ color: 0x3fa34d, flatShading: true });
+const plate = new THREE.Mesh(new THREE.BoxGeometry(plateSize, 0.2, plateSize), plateMat);
+plate.position.y = -0.1;
+scene.add(plate);
+world.addBody(new CANNON.Body({
+  mass: 0,
+  shape: new CANNON.Box(new CANNON.Vec3(plateSize / 2, 0.1, plateSize / 2)),
+  position: new CANNON.Vec3(0, -0.1, 0)
+}));
+
+const studCount = 20;
+const studs = new THREE.InstancedMesh(
+  new THREE.CylinderGeometry(0.06, 0.06, 0.04, 8),
+  new THREE.MeshLambertMaterial({ color: 0x4fbf5e, flatShading: true }),
+  studCount * studCount
+);
+const m4 = new THREE.Matrix4();
+let si = 0;
+for (let x = 0; x < studCount; x++) for (let z = 0; z < studCount; z++) {
+  m4.makeTranslation(
+    -plateSize / 2 + 0.25 + x * 0.5, 0.02,
+    -plateSize / 2 + 0.25 + z * 0.5
+  );
+  studs.setMatrixAt(si++, m4);
+}
+scene.add(studs);
+
+// ---------- Coins (physics bodies with pixel meshes) ----------
+const coinMat = new CANNON.Material('coin');
+const coinGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.004, 10);
+const coinMeshMat = new THREE.MeshLambertMaterial({ color: 0xffc83a, flatShading: true });
+const coins = [];
+
+function makeCoin(x, y, z) {
+  const body = new CANNON.Body({
+    mass: 0.05,
+    material: coinMat,
+    shape: new CANNON.Box(new CANNON.Vec3(0.02, 0.002, 0.02)),
+    position: new CANNON.Vec3(x, y, z),
+    linearDamping: 0.1,
+    angularDamping: 0.3
+  });
+  world.addBody(body);
+  const mesh = new THREE.Mesh(coinGeo, coinMeshMat);
+  scene.add(mesh);
+  const coin = { body, mesh };
+  coins.push(coin);
+  return coin;
+}
+for (let i = 0; i < 24; i++) {
+  makeCoin((Math.random() - 0.5) * 2, 0.3 + i * 0.01, -0.3 + (Math.random() - 0.5) * 1.5);
+}
+
+// ---------- Cloth pouch (verlet particles) ----------
+const COLS = 12, ROWS = 9;
+const CX = 0, CZ = -0.6;          // pouch center on the plate
+const PARTICLE_R = 0.012;         // collision radius for coin contact
+const P = [];                     // particles
+const idx = (r, c) => r * COLS + (((c % COLS) + COLS) % COLS);
+
+for (let r = 0; r < ROWS; r++) {
+  const t = r / (ROWS - 1);
+  const y = 0.02 + t * 0.36;
+  const radius = 0.02 + t * 0.09;   // narrow at the bottom, wide at the mouth
+  for (let c = 0; c < COLS; c++) {
+    const a = (c / COLS) * Math.PI * 2;
+    const pos = new THREE.Vector3(CX + Math.cos(a) * radius, y, CZ + Math.sin(a) * radius);
+    P.push({ pos, prev: pos.clone(), pinned: false, row: r, col: c, body: null });
+  }
+}
+const TOP = ROWS - 1;
+
+// Constraints: ring, vertical, diagonal
+const constraints = [];
+function addC(i, j) {
+  constraints.push([i, j, P[i].pos.distanceTo(P[j].pos)]);
+}
+for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+  addC(idx(r, c), idx(r, c + 1));
+  if (r < ROWS - 1) {
+    addC(idx(r, c), idx(r + 1, c));
+    addC(idx(r, c), idx(r + 1, c + 1));
+  }
+}
+
+// Cloth mesh
+const clothGeo = new THREE.BufferGeometry();
+const positions = new Float32Array(P.length * 3);
+clothGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+const clothIdx = [];
+for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS; c++) {
+  const a = idx(r, c), b = idx(r, c + 1), d = idx(r + 1, c), e = idx(r + 1, c + 1);
+  clothIdx.push(a, d, b, b, d, e);
+}
+clothGeo.setIndex(clothIdx);
+const clothMesh = new THREE.Mesh(
+  clothGeo,
+  new THREE.MeshLambertMaterial({ color: 0xb5542b, flatShading: true, side: THREE.DoubleSide })
+);
+scene.add(clothMesh);
+
+// Each particle is a kinematic sphere so coins collide with the cloth
+for (const p of P) {
+  const b = new CANNON.Body({
+    mass: 0,
+    type: CANNON.Body.KINEMATIC,
+    shape: new CANNON.Sphere(PARTICLE_R),
+    material: coinMat
+  });
+  world.addBody(b);
+  p.body = b;
+}
+
+// Drawstring: knot + string line
+let closure = 0;                  // 0 = open, 1 = fully drawn shut
+const knot = new THREE.Mesh(
+  new THREE.SphereGeometry(0.012, 6, 4),
+  new THREE.MeshLambertMaterial({ color: 0xf2e6c9, flatShading: true })
+);
+scene.add(knot);
+const stringGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+const stringLine = new THREE.Line(stringGeo, new THREE.LineBasicMaterial({ color: 0xf2e6c9 }));
+scene.add(stringLine);
+const knotBase = new THREE.Vector3(CX, 0.42, CZ + 0.12);
+knot.position.copy(knotBase);
+
+function clothStep(dt) {
+  // Verlet integration
+  const g = -9.82 * dt * dt;
+  for (const p of P) {
+    if (p.pinned) continue;
+    const vx = (p.pos.x - p.prev.x) * 0.98;
+    const vy = (p.pos.y - p.prev.y) * 0.98;
+    const vz = (p.pos.z - p.prev.z) * 0.98;
+    p.prev.copy(p.pos);
+    p.pos.x += vx;
+    p.pos.y += vy + g;
+    p.pos.z += vz;
+  }
+
+  // Drawstring: top rim contracts toward the center as closure grows
+  const rimR = 0.11 - 0.095 * closure;
+  for (let c = 0; c < COLS; c++) {
+    const p = P[idx(TOP, c)];
+    if (p.pinned) continue;
+    const a = (c / COLS) * Math.PI * 2;
+    const target = new THREE.Vector3(CX + Math.cos(a) * rimR, p.pos.y, CZ + Math.sin(a) * rimR);
+    p.pos.lerp(target, 0.12);
+  }
+
+  // Distance constraints
+  for (let iter = 0; iter < 4; iter++) {
+    for (const [i, j, rest] of constraints) {
+      const A = P[i], B = P[j];
+      const dx = B.pos.x - A.pos.x, dy = B.pos.y - A.pos.y, dz = B.pos.z - A.pos.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d === 0) continue;
+      const corr = (d - rest) / d * 0.5;
+      if (!A.pinned) { A.pos.x += dx * corr; A.pos.y += dy * corr; A.pos.z += dz * corr; }
+      if (!B.pinned) { B.pos.x -= dx * corr; B.pos.y -= dy * corr; B.pos.z -= dz * corr; }
+    }
+  }
+
+  // Floor
+  for (const p of P) if (p.pos.y < PARTICLE_R) p.pos.y = PARTICLE_R;
+}
+
+// ---------- Hands ----------
+const handGeo = new THREE.BoxGeometry(0.05, 0.03, 0.09);
+const handMat = new THREE.MeshLambertMaterial({ color: 0xffd0a0, flatShading: true });
+const hands = [];
+for (let i = 0; i < 2; i++) {
+  const ctrl = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(ctrl, grip);
+  grip.add(new THREE.Mesh(handGeo, handMat));
+
+  const hand = { i, grip, ctrl, held: null, pulling: false, last: new THREE.Vector3(), vel: new THREE.Vector3() };
+  hands.push(hand);
+
+  ctrl.addEventListener('squeezestart', () => grabStart(hand));
+  ctrl.addEventListener('squeezeend', () => grabEnd(hand));
+  ctrl.addEventListener('selectstart', () => {
+    if (grip.getWorldPosition(new THREE.Vector3()).distanceTo(knot.position) < 0.12) hand.pulling = true;
+  });
+  ctrl.addEventListener('selectend', () => { hand.pulling = false; });
+}
+
+const tmp = new THREE.Vector3();
+function grabStart(hand) {
+  const hp = hand.grip.getWorldPosition(tmp);
+  // Coins first
+  let best = null, bestD = 0.08;
+  for (const c of coins) {
+    const d = hp.distanceTo(new THREE.Vector3(c.body.position.x, c.body.position.y, c.body.position.z));
+    if (d < bestD) { bestD = d; best = c; }
+  }
+  if (best) {
+    hand.held = { type: 'coin', coin: best };
+    best.body.type = CANNON.Body.KINEMATIC;
+    best.body.velocity.set(0, 0, 0);
+    best.body.angularVelocity.set(0, 0, 0);
+    return;
+  }
+  // Then the rim of the pouch
+  let bestP = -1, bestPD = 0.07;
+  for (let c = 0; c < COLS; c++) {
+    const p = P[idx(TOP, c)];
+    const d = hp.distanceTo(p.pos);
+    if (d < bestPD) { bestPD = d; bestP = idx(TOP, c); }
+  }
+  if (bestP >= 0) {
+    hand.held = { type: 'cloth', index: bestP };
+    P[bestP].pinned = true;
+    closure = 0;                  // grabbing the loose rim opens the mouth
+  }
+}
+
+function grabEnd(hand) {
+  if (!hand.held) return;
+  if (hand.held.type === 'coin') {
+    const b = hand.held.coin.body;
+    b.type = CANNON.Body.DYNAMIC;
+    b.velocity.set(hand.vel.x, hand.vel.y, hand.vel.z);
+  } else {
+    P[hand.held.index].pinned = false;
+  }
+  hand.held = null;
+}
+
+function updateHands(dt) {
+  for (const hand of hands) {
+    const hp = hand.grip.getWorldPosition(new THREE.Vector3());
+    hand.vel.copy(hp).sub(hand.last).divideScalar(Math.max(dt, 1e-3));
+    hand.last.copy(hp);
+
+    if (hand.held?.type === 'coin') {
+      hand.held.coin.body.position.set(hp.x, hp.y, hp.z);
+    } else if (hand.held?.type === 'cloth') {
+      const p = P[hand.held.index];
+      p.pos.copy(hp);
+      p.prev.copy(hp);
+    }
+  }
+
+  // Pull the string while a hand holds the trigger near the knot
+  const pulling = hands.some(h => h.pulling);
+  if (pulling) closure = Math.min(1, closure + dt * 0.6);
+
+  // Knot follows the pulling hand a bit for feedback
+  const pullHand = hands.find(h => h.pulling);
+  if (pullHand) {
+    knot.position.lerp(pullHand.grip.getWorldPosition(new THREE.Vector3()), 0.3);
+  } else {
+    knot.position.lerp(knotBase, 0.1);
+  }
+
+  // Update the string line from the knot to the front of the rim
+  const front = P[idx(TOP, COLS / 4)].pos;
+  stringGeo.setFromPoints([knot.position.clone(), front.clone()]);
+}
+
+// ---------- Main loop ----------
+const clock = new THREE.Clock();
+const FIXED = 1 / 72;
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  // Cloth at a fixed substep for stability
+  const steps = Math.max(1, Math.round(dt / FIXED));
+  for (let s = 0; s < steps; s++) clothStep(FIXED);
+
+  // Sync cloth particles -> kinematic collider spheres and the cloth mesh
+  for (let i = 0; i < P.length; i++) {
+    const p = P[i];
+    p.body.position.set(p.pos.x, p.pos.y, p.pos.z);
+    positions[i * 3] = p.pos.x;
+    positions[i * 3 + 1] = p.pos.y;
+    positions[i * 3 + 2] = p.pos.z;
+  }
+  clothGeo.attributes.position.needsUpdate = true;
+  clothGeo.computeVertexNormals();
+
+  updateHands(dt);
+  world.step(FIXED, dt, 3);
+
+  for (const c of coins) {
+    c.mesh.position.copy(c.body.position);
+    c.mesh.quaternion.copy(c.body.quaternion);
+  }
+
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
