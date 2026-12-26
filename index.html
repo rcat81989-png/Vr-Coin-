@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Coin Pouch VR Prototype</title>
+<style>
+html, body { margin: 0; height: 100%; background: #8fd3ff; overflow: hidden; }
+canvas { image-rendering: pixelated; width: 100%; height: 100%; display: block; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import * as CANNON from 'cannon-es';
+
+const TAU = Math.PI * 2;
+const FIXED = 1 / 240;
+
+// ---------- Renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(0.35);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8fd3ff);
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(2, 4, 2);
+scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 50);
+const rig = new THREE.Group();
+rig.position.set(0, 0, 0.6);
+rig.add(camera);
+scene.add(rig);
+
+// ---------- Audio (generated, no files needed) ----------
+let actx = null;
+let noiseSrc = null, noiseGain = null;
+let lastClink = 0;
+
+function ensureAudio() {
+  if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+  if (actx.state === 'suspended') actx.resume();
+}
+
+function playClink() {
+  if (!actx) return;
+  const now = actx.currentTime;
+  const base = 1800 + Math.random() * 700;
+  for (const [f, vol] of [[base, 0.25], [base * 1.5, 0.12]]) {
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = 'sine';
+    o.frequency.value = f;
+    g.gain.setValueAtTime(vol, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+    o.connect(g).connect(actx.destination);
+    o.start(now);
+    o.stop(now + 0.2);
+  }
+}
+
+function startStringSound() {
+  if (!actx || noiseSrc) return;
+  const len = actx.sampleRate * 1;
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  noiseSrc = actx.createBufferSource();
+  noiseSrc.buffer = buf;
+  noiseSrc.loop = true;
+  const filter = actx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.value = 900;
+  filter.Q.value = 1.2;
+  noiseGain = actx.createGain();
+  noiseGain.gain.value = 0;
+  noiseSrc.connect(filter).connect(noiseGain).connect(actx.destination);
+  noiseSrc.start();
+}
+
+function setStringSound(level) {
+  if (noiseGain) noiseGain.gain.setTargetAtTime(Math.min(0.35, level), actx.currentTime, 0.03);
+}
+
+function stopStringSound() {
+  if (noiseSrc) {
+    noiseGain.gain.setTargetAtTime(0, actx.currentTime, 0.03);
+    noiseSrc.stop(actx.currentTime + 0.2);
+    noiseSrc = null;
+    noiseGain = null;
+  }
+}
+
+// ---------- Physics world ----------
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = false;
+world.solver.iterations = 20;
+
+const coinMat = new CANNON.Material('coin');
+world.addContactMaterial(new CANNON.ContactMaterial(coinMat, coinMat, { friction: 0.5, restitution: 0.05 }));
+world.defaultContactMaterial.friction = 0.5;
+world.defaultContactMaterial.restitution = 0.05;
+
+const floor = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+floor.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+world.addBody(floor);
+
+// ---------- Baseplate with studs ----------
+const plateSize = 10;
+const plate = new THREE.Mesh(
+  new THREE.BoxGeometry(plateSize, 0.2, plateSize),
+  new THREE.MeshLambertMaterial({ color: 0x3fa34d, flatShading: true })
+);
+plate.position.y = -0.1;
+scene.add(plate);
+
+const studCount = 20;
+const studs = new THREE.InstancedMesh(
+  new THREE.CylinderGeometry(0.06, 0.06, 0.04, 8),
+  new THREE.MeshLambertMaterial({ color: 0x4fbf5e, flatShading: true }),
+  studCount * studCount
+);
+const m4 = new THREE.Matrix4();
+let si = 0;
+for (let x = 0; x < studCount; x++) for (let z = 0; z < studCount; z++) {
+  m4.makeTranslation(-plateSize / 2 + 0.25 + x * 0.5, 0.02, -plateSize / 2 + 0.25 + z * 0.5);
+  studs.setMatrixAt(si++, m4);
+}
+scene.add(studs);
+
+// ---------- Coins ----------
+const coinGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.004, 12);
+const coinFaceGeo = new THREE.CylinderGeometry(0.014, 0.014, 0.0045, 12);
+const coinMeshMat = new THREE.MeshLambertMaterial({ color: 0xe9a520, flatShading: true, emissive: 0x3a2200 });
+const coinFaceMat = new THREE.MeshLambertMaterial({ color: 0xffd966, flatShading: true });
+const coins = [];
+
+function makeCoin(x, y, z) {
+  const body = new CANNON.Body({
+    mass: 0.05,
+    material: coinMat,
+    shape: new CANNON.Box(new CANNON.Vec3(0.02, 0.002, 0.02)),
+    position: new CANNON.Vec3(x, y, z),
+    linearDamping: 0.05,
+    angularDamping: 0.2
+  });
+  body.addEventListener('collide', () => {
+    const now = performance.now();
+    if (now - lastClink > 80 && body.velocity.length() > 0.25) {
+      lastClink = now;
+      playClink();
+    }
+  });
+  world.addBody(body);
+  const mesh = new THREE.Group();
+  mesh.add(new THREE.Mesh(coinGeo, coinMeshMat));
+  const face = new THREE.Mesh(coinFaceGeo, coinFaceMat);
+  face.position.y = 0.0005;
+  mesh.add(face);
+  scene.add(mesh);
+  coins.push({ body, mesh });
+}
+for (let i = 0; i < 20; i++) {
+  makeCoin((Math.random() - 0.5) * 1.2, 0.6 + i * 0.03, 0.2 + Math.random() * 0.3);
+}
+
+// ---------- Pouch: particle cloth ----------
+const COLS = 24, ROWS = 12;
+const TOP = ROWS - 1;
+const CENTER = COLS * ROWS;              // bottom cap point
+const BAG = { x: 0, z: -0.6 };
+const PR = 0.018;                        // collider radius per cloth point
+const RIM_OPEN = 0.085, RIM_SHUT = 0.03;
+const idx = (r, c) => r * COLS + (((c % COLS) + COLS) % COLS);
+
+const P = [];
+for (let r = 0; r < ROWS; r++) {
+  const t = r / TOP;
+  const y = 0.015 + t * 0.30;
+  const R = 0.05 + 0.035 * t;            // slightly flared mouth
+  for (let c = 0; c < COLS; c++) {
+    const a = (c / COLS) * TAU;
+    const x = BAG.x + Math.cos(a) * R, z = BAG.z + Math.sin(a) * R;
+    P.push({ pos: new THREE.Vector3(x, y, z), prev: new THREE.Vector3(x, y, z), inv: 1, body: null });
+  }
+}
+{
+  const p = new THREE.Vector3(BAG.x, 0.015, BAG.z);
+  P.push({ pos: p, prev: p.clone(), inv: 1, body: null });
+}
+
+// Constraints: stiff base, looser top
+const C = [];
+function link(a, b, stiff) {
+  C.push({ a, b, rest: P[a].pos.distanceTo(P[b].pos), stiff });
+}
+for (let r = 0; r < ROWS; r++) {
+  const t = r / TOP;
+  const stiff = 1 - 0.45 * t * t;        // bottom 1.0, top ~0.55
+  for (let c = 0; c < COLS; c++) {
+    link(idx(r, c), idx(r, c + 1), stiff);
+    if (r < TOP) {
+      link(idx(r, c), idx(r + 1, c), stiff);
+      link(idx(r, c), idx(r + 1, c + 1), stiff * 0.9);
+      link(idx(r, c + 1), idx(r + 1, c), stiff * 0.9);
+    }
+    if (r < TOP - 1) link(idx(r, c), idx(r + 2, c), stiff * 0.5);
+  }
+}
+// Bottom cap spokes keep the base flat and rigid
+for (let c = 0; c < COLS; c++) {
+  link(CENTER, idx(0, c), 1);
+  link(CENTER, idx(1, c), 0.8);
+}
+
+// Cloth mesh
+const clothGeo = new THREE.BufferGeometry();
+const clothPos = new Float32Array(P.length * 3);
+clothGeo.setAttribute('position', new THREE.BufferAttribute(clothPos, 3));
+const clothIdx = [];
+for (let r = 0; r < TOP; r++) for (let c = 0; c < COLS; c++) {
+  const a = idx(r, c), b = idx(r, c + 1), d = idx(r + 1, c), e = idx(r + 1, c + 1);
+  clothIdx.push(a, d, b, b, d, e);
+}
+for (let c = 0; c < COLS; c++) clothIdx.push(CENTER, idx(0, c + 1), idx(0, c));
+clothGeo.setIndex(clothIdx);
+const clothMesh = new THREE.Mesh(
+  clothGeo,
+  new THREE.MeshLambertMaterial({ color: 0x8a4a22, flatShading: true, side: THREE.DoubleSide })
+);
+scene.add(clothMesh);
+
+// Each cloth point is a kinematic collider so coins bounce off
+for (const p of P) {
+  p.body = new CANNON.Body({
+    mass: 0,
+    type: CANNON.Body.KINEMATIC,
+    shape: new CANNON.Sphere(PR),
+    material: coinMat
+  });
+  world.addBody(p.body);
+}
+
+// ---------- Drawstring: a limp rope of linked segments ----------
+let closure = 0;
+const ANCHOR = new THREE.Vector3(BAG.x, 0.42, BAG.z);
+const ROPE_N = 10, ROPE_SEG = 0.04;
+const rope = [];
+const ropeStart = P[idx(TOP, COLS / 4)].pos;
+for (let i = 0; i <= ROPE_N; i++) {
+  const t = i / ROPE_N;
+  const p = ropeStart.clone().lerp(ANCHOR, t);
+  rope.push({ pos: p, prev: p.clone() });
+}
+const ropeGeo = new THREE.BufferGeometry();
+const ropePos = new Float32Array((ROPE_N + 1) * 3);
+ropeGeo.setAttribute('position', new THREE.BufferAttribute(ropePos, 3));
+scene.add(new THREE.Line(ropeGeo, new THREE.LineBasicMaterial({ color: 0xf2e6c9 })));
+
+const knot = new THREE.Mesh(
+  new THREE.SphereGeometry(0.012, 6, 4),
+  new THREE.MeshLambertMaterial({ color: 0xf2e6c9, flatShading: true })
+);
+knot.position.copy(ANCHOR);
+scene.add(knot);
+
+// ---------- Cloth simulation ----------
+function clothStep(dt) {
+  const damp = 0.995;
+  const g = -9.82 * dt * dt;
+  for (const p of P) {
+    if (p.inv === 0) continue;
+    const vx = (p.pos.x - p.prev.x) * damp;
+    const vy = (p.pos.y - p.prev.y) * damp;
+    const vz = (p.pos.z - p.prev.z) * damp;
+    p.prev.copy(p.pos);
+    p.pos.x += vx;
+    p.pos.y += vy + g;
+    p.pos.z += vz;
+  }
+
+  // Drawstring pulls the top ring inward as the bag closes
+  const R = RIM_OPEN + (RIM_SHUT - RIM_OPEN) * closure;
+  for (let c = 0; c < COLS; c++) {
+    const p = P[idx(TOP, c)];
+    if (p.inv === 0) continue;
+    const a = (c / COLS) * TAU;
+    const tx = BAG.x + Math.cos(a) * R, tz = BAG.z + Math.sin(a) * R;
+    p.pos.x += (tx - p.pos.x) * 0.08;
+    p.pos.z += (tz - p.pos.z) * 0.08;
+  }
+
+  // Distance constraints (fixed lengths, no infinite stretch)
+  for (let it = 0; it < 12; it++) {
+    for (const k of C) {
+      const A = P[k.a], B = P[k.b];
+      const w = A.inv + B.inv;
+      if (w === 0) continue;
+      const dx = B.pos.x - A.pos.x, dy = B.pos.y - A.pos.y, dz = B.pos.z - A.pos.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d < 1e-7) continue;
+      const diff = ((d - k.rest) / d) * k.stiff;
+      const sa = (A.inv / w) * diff, sb = (B.inv / w) * diff;
+      A.pos.x += dx * sa; A.pos.y += dy * sa; A.pos.z += dz * sa;
+      B.pos.x -= dx * sb; B.pos.y -= dy * sb; B.pos.z -= dz * sb;
+    }
+  }
+
+  // Floor
+  for (const p of P) if (p.pos.y < PR) p.pos.y = PR;
+}
+
+function syncCloth() {
+  for (let i = 0; i < P.length; i++) {
+    const p = P[i];
+    p.body.position.set(p.pos.x, p.pos.y, p.pos.z);
+    clothPos[i * 3] = p.pos.x;
+    clothPos[i * 3 + 1] = p.pos.y;
+    clothPos[i * 3 + 2] = p.pos.z;
+  }
+  clothGeo.attributes.position.needsUpdate = true;
+  clothGeo.computeVertexNormals();
+}
+
+function stepRope(dt) {
+  const rimPt = P[idx(TOP, COLS / 4)].pos;
+  rope[0].pos.copy(rimPt);
+  rope[0].prev.copy(rimPt);
+  const end = rope[ROPE_N];
+  end.pos.copy(knot.position);
+  end.prev.copy(knot.position);
+
+  const damp = 0.98;
+  const g = -9.82 * dt * dt;
+  for (let i = 1; i < ROPE_N; i++) {
+    const p = rope[i];
+    const vx = (p.pos.x - p.prev.x) * damp;
+    const vy = (p.pos.y - p.prev.y) * damp;
+    const vz = (p.pos.z - p.prev.z) * damp;
+    p.prev.copy(p.pos);
+    p.pos.x += vx; p.pos.y += vy + g; p.pos.z += vz;
+    if (p.pos.y < 0.01) p.pos.y = 0.01;
+  }
+  for (let it = 0; it < 6; it++) {
+    for (let i = 0; i < ROPE_N; i++) {
+      const A = rope[i].pos, B = rope[i + 1].pos;
+      const dx = B.x - A.x, dy = B.y - A.y, dz = B.z - A.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d < 1e-7) continue;
+      const diff = (d - ROPE_SEG) / d;
+      const aFixed = i === 0, bFixed = i + 1 === ROPE_N;
+      if (!aFixed && !bFixed) {
+        A.x += dx * diff * 0.5; A.y += dy * diff * 0.5; A.z += dz * diff * 0.5;
+        B.x -= dx * diff * 0.5; B.y -= dy * diff * 0.5; B.z -= dz * diff * 0.5;
+      } else if (!aFixed) {
+        A.x += dx * diff; A.y += dy * diff; A.z += dz * diff;
+      } else if (!bFixed) {
+        B.x -= dx * diff; B.y -= dy * diff; B.z -= dz * diff;
+      }
+    }
+  }
+  for (let i = 0; i <= ROPE_N; i++) {
+    ropePos[i * 3] = rope[i].pos.x;
+    ropePos[i * 3 + 1] = rope[i].pos.y;
+    ropePos[i * 3 + 2] = rope[i].pos.z;
+  }
+  ropeGeo.attributes.position.needsUpdate = true;
+}
+
+// ---------- Hands (original steel gauntlets with gold trim) ----------
+const steelMat = new THREE.MeshLambertMaterial({ color: 0x6d7d91, flatShading: true });
+const darkSteelMat = new THREE.MeshLambertMaterial({ color: 0x3e4a5a, flatShading: true });
+const goldMat = new THREE.MeshLambertMaterial({ color: 0xe0b050, flatShading: true, emissive: 0x2a1a00 });
+
+function box(w, h, d, mat) {
+  return new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+}
+
+function makeFinger(x, y, rotY = 0) {
+  const root = new THREE.Group();
+  root.position.set(x, y, -0.095);
+  root.rotation.y = rotY;
+  const joints = [];
+  let parent = root;
+  for (let s = 0; s < 3; s++) {
+    const j = new THREE.Group();
+    if (s > 0) j.position.z = -0.035;
+    const seg = box(0.016, 0.016, 0.036, steelMat);
+    seg.position.z = -0.018;
+    j.add(seg);
+    parent.add(j);
+    joints.push(j);
+    parent = j;
+  }
+  const tip = box(0.018, 0.018, 0.01, goldMat);
+  tip.position.z = -0.038;
+  parent.add(tip);
+  root.userData.joints = joints;
+  return root;
+}
+
+function makeHand() {
+  const hand = new THREE.Group();
+  // Cuff at the wrist
+  hand.add(box(0.07, 0.03, 0.05, darkSteelMat).translateZ(0.025));
+  // Gold plate on the back of the cuff
+  hand.add(box(0.03, 0.005, 0.03, goldMat).translateY(0.018).translateZ(0.025));
+  // Palm
+  hand.add(box(0.075, 0.02, 0.07, steelMat).translateZ(-0.06));
+  // Gold trim along the palm edge
+  hand.add(box(0.077, 0.004, 0.006, goldMat).translateY(-0.011).translateZ(-0.095));
+
+  const fingers = [];
+  for (const x of [-0.03, -0.01, 0.01, 0.03]) {
+    const f = makeFinger(x, 0);
+    hand.add(f);
+    fingers.push(f);
+  }
+  // Thumb
+  const thumb = makeFinger(0.045, -0.005, 0.6);
+  hand.add(thumb);
+  fingers.push(thumb);
+
+  hand.userData.fingers = fingers;
+  return hand;
+}
+
+const hands = [];
+const tmp = new THREE.Vector3();
+
+for (let i = 0; i < 2; i++) {
+  const ctrl = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(ctrl, grip);
+  grip.add(makeHand());
+
+  const hand = {
+    grip, ctrl,
+    held: null,
+    pulling: false,
+    squeezing: false,
+    curl: 0,
+    startHp: new THREE.Vector3(),
+    startClosure: 0,
+    prev: new THREE.Vector3(),
+    vel: new THREE.Vector3()
+  };
+  hands.push(hand);
+
+  ctrl.addEventListener('squeezestart', () => { ensureAudio(); hand.squeezing = true; grab(hand); });
+  ctrl.addEventListener('squeezeend', () => { hand.squeezing = false; release(hand); });
+  ctrl.addEventListener('selectstart', () => { ensureAudio(); startString(hand); });
+  ctrl.addEventListener('selectend', () => { endString(hand); });
+}
+
+function grab(hand) {
+  const hp = hand.grip.getWorldPosition(new THREE.Vector3());
+
+  let bestCoin = null, bestD = 0.08;
+  for (const c of coins) {
+    const d = hp.distanceTo(new THREE.Vector3(c.body.position.x, c.body.position.y, c.body.position.z));
+    if (d < bestD) { bestD = d; bestCoin = c; }
+  }
+  if (bestCoin) {
+    hand.held = { type: 'coin', coin: bestCoin };
+    bestCoin.body.type = CANNON.Body.KINEMATIC;
+    bestCoin.body.updateMassProperties();
+    return;
+  }
+
+  let bestI = -1, bestPD = 0.08;
+  for (let r = ROWS - 2; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const i = idx(r, c);
+    const d = hp.distanceTo(P[i].pos);
+    if (d < bestPD) { bestPD = d; bestI = i; }
+  }
+  if (bestI >= 0) {
+    hand.held = { type: 'cloth', i: bestI };
+    P[bestI].inv = 0;
+  }
+}
+
+function release(hand) {
+  if (!hand.held) return;
+  if (hand.held.type === 'coin') {
+    const b = hand.held.coin.body;
+    b.type = CANNON.Body.DYNAMIC;
+    b.updateMassProperties();
+    b.velocity.set(hand.vel.x, hand.vel.y, hand.vel.z);
+    b.wakeUp();
+  } else {
+    P[hand.held.i].inv = 1;
+  }
+  hand.held = null;
+}
+
+function startString(hand) {
+  const hp = hand.grip.getWorldPosition(new THREE.Vector3());
+  if (hp.distanceTo(knot.position) < 0.12) {
+    hand.pulling = true;
+    hand.startHp.copy(hp);
+    hand.startClosure = closure;
+    startStringSound();
+  }
+}
+
+function endString(hand) {
+  hand.pulling = false;
+  if (!hands.some(h => h.pulling)) stopStringSound();
+}
+
+function updateHands(dt) {
+  for (const hand of hands) {
+    const hp = hand.grip.getWorldPosition(new THREE.Vector3());
+    hand.vel.copy(hp).sub(hand.prev).divideScalar(Math.max(dt, 1e-3));
+    hand.prev.copy(hp);
+
+    // Finger curl animation
+    const target = hand.squeezing ? 1 : 0;
+    hand.curl += (target - hand.curl) * Math.min(1, dt * 12);
+    for (const f of hand.grip.children[0]?.userData.fingers || []) {
+      for (const j of f.userData.joints) j.rotation.x = -hand.curl * 0.9;
+    }
+
+    if (hand.held?.type === 'coin') {
+      const b = hand.held.coin.body;
+      b.position.set(hp.x, hp.y, hp.z);
+      b.velocity.set(hand.vel.x, hand.vel.y, hand.vel.z);
+    } else if (hand.held?.type === 'cloth') {
+      const p = P[hand.held.i];
+      p.pos.copy(hp);
+      p.prev.copy(hp);
+    }
+
+    if (hand.pulling) {
+      // Pulling your hand outward from its starting point closes the bag
+      const outward = hand.startHp.clone().sub(ANCHOR).normalize();
+      const pulled = hp.clone().sub(hand.startHp).dot(outward);
+      closure = Math.min(1, Math.max(0, hand.startClosure + pulled / 0.15));
+      const ropeLen = ROPE_N * ROPE_SEG;
+      const rimPt = P[idx(TOP, COLS / 4)].pos;
+      const toHand = hp.clone().sub(rimPt);
+      if (toHand.length() > ropeLen) toHand.setLength(ropeLen);
+      knot.position.copy(rimPt).add(toHand);
+    }
+  }
+
+  const pullingHand = hands.find(h => h.pulling);
+  if (!pullingHand) knot.position.lerp(ANCHOR, 0.1);
+
+  // Drive the string sound from how fast the bag is closing
+  if (pullingHand) {
+    const speed = Math.abs(closure - (pullingHand.lastClosure ?? closure)) / Math.max(dt, 1e-3);
+    pullingHand.lastClosure = closure;
+    setStringSound(speed * 0.15);
+  }
+}
+
+// ---------- Main loop ----------
+const clock = new THREE.Clock();
+let acc = 0;
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  updateHands(dt);
+  stepRope(dt);
+
+  acc += dt;
+  while (acc >= FIXED) {
+    clothStep(FIXED);
+    syncCloth();
+    world.step(FIXED);
+    acc -= FIXED;
+  }
+
+  for (const c of coins) {
+    c.mesh.position.copy(c.body.position);
+    c.mesh.quaternion.copy(c.body.quaternion);
+  }
+
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
